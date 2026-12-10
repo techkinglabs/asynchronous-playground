@@ -263,18 +263,38 @@ public final class AsyncCommandProcessor {
         return running;
     }
 
-    /** Wait until all worker threads have finished. */
+    /**
+     * Wait until all worker threads have finished.
+     *
+     * <p>The timeout is shared by all workers within each phase: one
+     * deadline for draining, then — after interrupting the workers
+     * still alive — one deadline for them to die. Waiting per worker
+     * would multiply the timeout by the worker count (8 workers x
+     * 10 s x 2 phases = 160 s for a configured 10 s timeout), so
+     * the total wait here is at most two timeouts, not one per
+     * worker.</p>
+     */
     public void awaitTermination() throws InterruptedException {
-        for (Thread worker : workers) {
-            worker.join(TimeUnit.SECONDS.toMillis(shutdownTimeoutSeconds));
-        }
+        joinAll(System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds));
         for (Thread worker : workers) {
             if (worker.isAlive()) {
                 worker.interrupt();
             }
         }
+        joinAll(System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds));
+    }
+
+    /** Join every worker until the shared deadline, then give up on the rest. */
+    private void joinAll(long deadlineNanos) throws InterruptedException {
         for (Thread worker : workers) {
-            worker.join(TimeUnit.SECONDS.toMillis(shutdownTimeoutSeconds));
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0) {
+                return;
+            }
+            // Two-arg join: toMillis() alone would truncate a
+            // sub-millisecond remainder to 0, and join(0) waits
+            // forever instead of returning.
+            worker.join(remaining / 1_000_000, (int) (remaining % 1_000_000));
         }
     }
 
@@ -387,7 +407,17 @@ public final class AsyncCommandProcessor {
                     log.warning("DATA_MODIFY ignored, user not logged in: " + modify.userId());
                 } else if (writeSafely(() ->
                         modifications.recordModification(modify.userId(), Instant.now()))) {
-                    sessions.recordModification(modify.userId());
+                    // The database write succeeded, so this must
+                    // succeed too: sticky routing guarantees no other
+                    // worker can log this user out in between. If it
+                    // ever returns false, the database holds a
+                    // modification the in-memory state does not
+                    // count — say so loudly instead of hiding it.
+                    if (!sessions.recordModification(modify.userId())) {
+                        log.warning("DATA_MODIFY recorded in database but user is "
+                                + "no longer logged in, not counted in memory: "
+                                + modify.userId());
+                    }
                 }
             }
             case Command.Stats ignored ->

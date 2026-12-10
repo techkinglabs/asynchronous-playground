@@ -1,6 +1,7 @@
 package com.techkinglabs.playground.async;
 
 import com.techkinglabs.playground.command.Command;
+import com.techkinglabs.playground.config.AppConfig;
 import com.techkinglabs.playground.repository.InMemoryModificationRepository;
 import com.techkinglabs.playground.repository.InMemorySessionRepository;
 import com.techkinglabs.playground.repository.ModificationRepository;
@@ -15,7 +16,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -207,5 +211,76 @@ class AsyncCommandProcessorTest {
         String out = outBytes.toString(StandardCharsets.UTF_8);
         assertTrue(out.contains("totalModifications: 0"), out);
         assertTrue(errBytes.toString(StandardCharsets.UTF_8).contains("database write failed"));
+    }
+
+    /** A repository that blocks every worker in recordModification until interrupted. */
+    private static final class StuckRepository implements ModificationRepository {
+        final CountDownLatch entered;
+
+        StuckRepository(int workers) {
+            entered = new CountDownLatch(workers);
+        }
+
+        @Override
+        public void recordModification(String userId, Instant createdAt) {
+            entered.countDown();
+            try {
+                // Never released on purpose: the only way out is the
+                // interrupt from awaitTermination.
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                // Return normally: the worker then takes EXIT (or is
+                // interrupted out of take()) and dies cleanly.
+            }
+        }
+
+        @Override
+        public long totalCount() {
+            return 0;
+        }
+
+        @Override
+        public long countForUser(String userId) {
+            return 0;
+        }
+
+        @Override
+        public Map<String, Long> countPerUser() {
+            return Map.of();
+        }
+    }
+
+    @Test
+    void awaitTerminationSharesOneTimeoutAcrossWorkers() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "8");
+        props.setProperty("queue.capacity", "100");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        AppConfig config = AppConfig.from(props, new Properties());
+
+        StuckRepository modifications = new StuckRepository(8);
+        AsyncCommandProcessor processor = new AsyncCommandProcessor(
+                new SessionService(), modifications, new InMemorySessionRepository(),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                config);
+        processor.start();
+        // One user per queue (least-loaded spreads them), so all
+        // 8 workers get stuck in the repository.
+        for (int i = 1; i <= 8; i++) {
+            processor.submit(new Command.Login("user" + i));
+            processor.submit(new Command.DataModify("user" + i));
+        }
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "all 8 workers should be stuck in the repository");
+        processor.requestShutdown();
+        // Joining each worker for the full timeout in turn would
+        // take 8 x 1 s to drain plus 8 x 1 s after the interrupt;
+        // the shared deadline must finish in about 2 s.
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            processor.awaitTermination();
+            return null;
+        });
     }
 }

@@ -108,6 +108,20 @@ still alive at that point is blocked on an empty pipe with
 nothing left to drain, so the JVM can safely halt it after
 the hook returns.
 
+The hook is registered before the database is initialised and
+the workers are started: a hook registered only after startup
+would not exist at all if the signal arrived during database
+initialisation or state restore. The processor and the database
+are therefore reached through holders that are filled in as
+startup proceeds, and the hook null-checks them — if the
+processor was never created, no command was ever read, so there
+is nothing to drain.
+
+`awaitTermination()` shares one timeout across all workers in
+each phase (drain, then die after interrupt): joining each
+worker for the full timeout in turn would multiply it by the
+worker count, so shutdown takes at most two timeouts in total.
+
 One more shutdown race is not in the hook at all: by default H2
 registers its own shutdown hook that closes the database when
 the VM starts shutting down. That hook runs concurrently with

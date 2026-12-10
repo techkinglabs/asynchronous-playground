@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -57,22 +58,12 @@ public final class Main {
         final AppConfig config = loaded;
         LOG.info(() -> "starting with " + config.queueCount() + " queues, db=" + config.dbPath());
 
-        Database database = new Database(Database.fileUrl(config.dbPath()));
-        final Database databaseForHook = database;
-        database.initialize();
-
-        ModificationRepository modifications = new JdbcModificationRepository(database);
-        SessionRepository sessionStore = new JdbcSessionRepository(database);
-
-        // Restore state from the previous run, if any.
-        SessionService sessions = new SessionService(
-                sessionStore.loggedInUsers(), modifications.countPerUser());
-
-        AsyncCommandProcessor processor = new AsyncCommandProcessor(
-                sessions, modifications, sessionStore, System.out, System.err, config);
-        processor.start();
-
         final Thread mainThread = Thread.currentThread();
+        // Holders so the shutdown hook can be registered before the
+        // processor and the database exist (see below); they are
+        // filled in as startup proceeds.
+        final AtomicReference<AsyncCommandProcessor> processorRef = new AtomicReference<>();
+        final AtomicReference<Database> databaseRef = new AtomicReference<>();
 
         // Shutdown hook: signal the reader, give it a moment to drain
         // lines already available in STDIN, and only then close STDIN
@@ -81,6 +72,15 @@ public final class Main {
         // shutdown (awaitTermination + closeWorkerConnections in the
         // finally block below). If the reader is stuck, fall back to
         // the same drain-and-stop path from the hook itself.
+        //
+        // The hook is registered BEFORE the database is initialised
+        // and the workers are started, on purpose: a hook registered
+        // only after startup would not exist at all if SIGTERM /
+        // Ctrl+C arrived during database initialisation or state
+        // restore, and the JVM would halt with no drain attempt.
+        // The holders are therefore read fresh at each step and
+        // null-checked — if the processor was never created, no
+        // command was ever read, so there is nothing to drain.
         //
         // The second join is deliberately short (500 ms, not the
         // 10 s worker timeout): closing System.in does NOT reliably
@@ -103,7 +103,10 @@ public final class Main {
         // logging handlers, so a Logger call from this hook can be
         // silently lost depending on which hook runs first.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            processor.prepareShutdown();
+            AsyncCommandProcessor processor = processorRef.get();
+            if (processor != null) {
+                processor.prepareShutdown();
+            }
             try {
                 mainThread.join(500);
             } catch (InterruptedException e) {
@@ -121,7 +124,9 @@ public final class Main {
                     Thread.currentThread().interrupt();
                 }
             }
-            if (mainThread.isAlive()) {
+            processor = processorRef.get();
+            Database database = databaseRef.get();
+            if (mainThread.isAlive() && processor != null) {
                 processor.requestShutdown();
                 try {
                     processor.awaitTermination();
@@ -129,11 +134,29 @@ public final class Main {
                     Thread.currentThread().interrupt();
                     System.err.println("WARNING: shutdown hook interrupted while waiting for workers");
                 } finally {
-                    databaseForHook.closeWorkerConnections();
+                    if (database != null) {
+                        database.closeWorkerConnections();
+                    }
                 }
             }
             System.err.println("shutdown hook complete");
         }, "shutdown-hook"));
+
+        Database database = new Database(Database.fileUrl(config.dbPath()));
+        databaseRef.set(database);
+        database.initialize();
+
+        ModificationRepository modifications = new JdbcModificationRepository(database);
+        SessionRepository sessionStore = new JdbcSessionRepository(database);
+
+        // Restore state from the previous run, if any.
+        SessionService sessions = new SessionService(
+                sessionStore.loggedInUsers(), modifications.countPerUser());
+
+        AsyncCommandProcessor processor = new AsyncCommandProcessor(
+                sessions, modifications, sessionStore, System.out, System.err, config);
+        processorRef.set(processor);
+        processor.start();
 
         try {
             // Router: read STDIN and nothing else. Parsing never throws,
