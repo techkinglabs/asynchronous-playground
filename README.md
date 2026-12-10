@@ -30,6 +30,8 @@ java -jar target/asynchronous-playground-1.0.0.jar ./data/my-playground
 
 Type commands, one per line. `STDOUT` is reserved for `STATS()` output,
 warnings and errors go to `STDERR`, so the application stays scriptable.
+`EXIT()`, EOF on STDIN, and Ctrl+C / SIGTERM all drain the queues and
+wait for pending database writes before terminating.
 
 ## Configuration
 

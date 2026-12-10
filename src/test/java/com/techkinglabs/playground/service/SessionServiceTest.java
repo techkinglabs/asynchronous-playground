@@ -85,6 +85,38 @@ class SessionServiceTest {
     }
 
     @Test
+    void loggedInUserWithNoModificationsAppearsAsZero() {
+        SessionService service = new SessionService();
+        service.login("jozef");
+        service.recordModification("jozef");
+        service.recordModification("jozef");
+        service.login("anna");
+
+        StatisticsSnapshot stats = service.snapshot();
+        assertEquals(2, stats.loggedInUsers());
+        assertEquals(2, stats.totalModifications());
+        // README example: a logged-in user with no modifications yet
+        // is listed as anna=0, not omitted.
+        assertEquals(0L, stats.modificationsPerUser().get("anna"));
+        assertEquals(2L, stats.modificationsPerUser().get("jozef"));
+    }
+
+    @Test
+    void loggedOutUserWithNoModificationsDoesNotAppear() {
+        SessionService service = new SessionService();
+        service.login("anna");
+        assertTrue(service.logout("anna"));
+        service.login("jozef");
+        service.recordModification("jozef");
+
+        StatisticsSnapshot stats = service.snapshot();
+        assertEquals(1, stats.loggedInUsers());
+        assertEquals(1, stats.totalModifications());
+        assertFalse(stats.modificationsPerUser().containsKey("anna"));
+        assertEquals(1L, stats.modificationsPerUser().get("jozef"));
+    }
+
+    @Test
     void restoredStateIsUsed() {
         SessionService service = new SessionService(
                 java.util.List.of("jozef"), java.util.Map.of("jozef", 5L));

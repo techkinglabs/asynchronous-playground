@@ -79,6 +79,46 @@ Only then is the snapshot taken (STATS) or shutdown completed
 single producer: no new user command can be submitted between the
 marker being enqueued to queue 0 and to queue N-1.
 
+## Shutdown: EXIT(), EOF, and SIGTERM / Ctrl+C
+
+`EXIT()` and EOF drain the same way, but a signal does not go
+through the main thread at all. The JVM shutdown hook must
+therefore do the draining itself — and it must do it in the
+right order, or it loses commands in two different ways:
+
+1. A hook that merely enqueues `EXIT()` and returns lets the JVM
+   halt with commands still queued, and with H2 connections never
+   cleanly closed, so even already-written data can be lost from
+   the MVStore buffer. The hook must wait for the workers and
+   close the database.
+2. A hook that closes STDIN immediately discards commands still
+   sitting unread in the pipe, and commands the router submits
+   after `EXIT()` was broadcast are dropped as "shutting down".
+
+So the hook first only *signals* shutdown (`prepareShutdown()`),
+gives the reader 500 ms to drain lines already available in
+STDIN, and only then closes STDIN to unblock it if it is still
+waiting for input. Then it joins the main thread briefly (500 ms,
+not the 10 s worker timeout — closing `System.in` does not
+reliably unblock a thread blocked in `readLine()` on a pipe on
+Linux, so waiting longer would make every SIGTERM take 10 s).
+Only if the main thread is still stuck after that does the hook
+force the same drain-and-stop path itself. A reader that is
+still alive at that point is blocked on an empty pipe with
+nothing left to drain, so the JVM can safely halt it after
+the hook returns.
+
+One more shutdown race is not in the hook at all: by default H2
+registers its own shutdown hook that closes the database when
+the VM starts shutting down. That hook runs concurrently with
+ours, so on SIGTERM it closed the database while the workers
+were still draining — their writes failed with "Database is
+already closed" (90121) or "open in exclusive mode" (90135)
+and the modifications were lost. `Database.fileUrl()` therefore
+sets `DB_CLOSE_ON_EXIT=FALSE`; the explicit
+`closeWorkerConnections()` after `awaitTermination()` is the
+only close.
+
 ## Why one H2 database with N connections, not N databases?
 
 Each worker needs its own JDBC `Connection` because a connection is
@@ -88,6 +128,19 @@ aggregate across N files, a restart would need to restore from N
 files, and a user migrating queues would split their history.
 One database, N connections (thread confinement) gives the same
 parallel writes with one file, one schema and one query for `STATS()`.
+
+## STATS: who appears, and the database path
+
+- `modificationsPerUser` is the union of users who have ever
+  modified anything and users who are currently logged in (with
+  `0` if they have not modified yet). That is what README promises
+  (`anna=0, jozef=2`): a logged-in user with no modifications is
+  listed, a logged-out user with no modifications is not.
+- `db.path` is a plain relative path in the user's mind, so H2's
+  rule that an implicitly relative path (`data/db`) is rejected
+  (error 90011) is normalised away in `Database.fileUrl()`:
+  a bare relative path becomes `./data/db`. Absolute, `~/`,
+  `./` and `../` paths are left alone.
 
 ## Why not 8 processes instead of 8 threads?
 

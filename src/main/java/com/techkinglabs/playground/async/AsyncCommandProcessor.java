@@ -95,6 +95,8 @@ public final class AsyncCommandProcessor {
 
     private volatile boolean running = true;
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+    /** Guard so EXIT() is broadcast to the queues exactly once. */
+    private final AtomicBoolean exitSent = new AtomicBoolean(false);
 
     /** Default configuration: 8 queues, capacity 1000, 10s shutdown timeout. */
     public AsyncCommandProcessor(SessionService sessions,
@@ -234,9 +236,26 @@ public final class AsyncCommandProcessor {
      * Broadcasts {@code EXIT()} to every queue if not already done.
      */
     public void requestShutdown() {
-        if (shutdownRequested.compareAndSet(false, true) && running) {
-            submit(new Command.Exit());
-        }
+        shutdownRequested.set(true);
+        submit(new Command.Exit());
+    }
+
+    /**
+     * Signal that shutdown was requested, without broadcasting
+     * {@code EXIT()} yet. The router (STDIN reader) uses this to
+     * drain lines that are already available in STDIN before it
+     * submits {@code EXIT()} itself: a hook that broadcast EXIT
+     * immediately and closed STDIN would discard commands still
+     * sitting unread in the pipe, and commands the router submits
+     * afterwards would be dropped as "shutting down".
+     */
+    public void prepareShutdown() {
+        shutdownRequested.set(true);
+    }
+
+    /** Whether shutdown was requested (by {@link #prepareShutdown} or {@link #requestShutdown}). */
+    public boolean isShutdownRequested() {
+        return shutdownRequested.get();
     }
 
     /** Whether the processor is still accepting and dispatching commands. */
@@ -302,6 +321,9 @@ public final class AsyncCommandProcessor {
     }
 
     private void broadcastExit() throws InterruptedException {
+        if (!exitSent.compareAndSet(false, true)) {
+            return;
+        }
         running = false;
         for (int i = 0; i < queueCount; i++) {
             queues.get(i).put(new Command.Exit());

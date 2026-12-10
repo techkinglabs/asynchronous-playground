@@ -138,6 +138,15 @@ public final class SessionService {
             perUser.put(entry.getKey(), count);
             total += count;
         }
+        // Every currently logged-in user appears, even with 0
+        // modifications: README promises "anna=0, jozef=2" for a
+        // logged-in anna who has not modified anything yet. Users
+        // who logged out with 0 modifications do not appear — they
+        // are neither logged in nor part of the modification history.
+        // Users who logged out after modifying stay in the map above.
+        for (String userId : loggedIn) {
+            perUser.putIfAbsent(userId, 0L);
+        }
         // Sorted AND unmodifiable: Map.copyOf() has unspecified (and
         // in practice salted, run-dependent) iteration order, which
         // would make STATS output non-deterministic. A TreeMap copy

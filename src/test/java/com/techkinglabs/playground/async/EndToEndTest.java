@@ -90,6 +90,27 @@ class EndToEndTest {
     }
 
     @Test
+    void readmeExampleShowsZeroModificationsForLoggedInUser(@TempDir Path tempDir) throws InterruptedException {
+        String dbPath = tempDir.resolve("playground").toString();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+
+        // Exactly the README example: anna is logged in but has not
+        // modified anything yet, so STATS() must print anna=0.
+        String out = runMain(String.join("\n",
+                "LOGIN(jozef)",
+                "DATA_MODIFY(jozef)",
+                "DATA_MODIFY(jozef)",
+                "LOGIN(anna)",
+                "STATS()",
+                "EXIT()",
+                ""), dbPath, errBytes);
+
+        assertTrue(out.contains("loggedInUsers: 2"), out);
+        assertTrue(out.contains("totalModifications: 2"), out);
+        assertTrue(out.contains("anna=0, jozef=2"), out);
+    }
+
+    @Test
     void reLoginOrderingAcrossLogout(@TempDir Path tempDir) throws InterruptedException {
         String dbPath = tempDir.resolve("playground").toString();
         ByteArrayOutputStream errBytes = new ByteArrayOutputStream();

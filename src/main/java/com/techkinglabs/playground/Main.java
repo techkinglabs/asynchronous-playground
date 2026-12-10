@@ -15,6 +15,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -30,9 +31,16 @@ import java.util.logging.Logger;
  *
  * <p>The STDIN reader thread is the router: it parses each line and
  * hands the command to the processor, which assigns it to a worker
- * queue. A JVM shutdown hook (SIGTERM / Ctrl+C) closes STDIN, which
- * unblocks the reader, and requests the same drain-and-stop shutdown
- * as {@code EXIT()}.</p>
+ * queue. A JVM shutdown hook (SIGTERM / Ctrl+C) first signals the
+ * reader to drain lines already available in STDIN, then — only if
+ * the reader is still blocked — closes STDIN to unblock it, and
+ * waits for the reader to finish the same drain-and-stop shutdown
+ * as {@code EXIT()}. The hook itself must wait: after a hook
+ * returns the JVM halts, so a hook that only enqueued {@code EXIT()}
+ * would lose every command still queued behind it, and the H2 file
+ * would never be flushed by a clean connection close. Closing STDIN
+ * immediately would be just as lossy in the other direction: it
+ * discards commands still sitting unread in the pipe.</p>
  */
 public final class Main {
 
@@ -50,6 +58,7 @@ public final class Main {
         LOG.info(() -> "starting with " + config.queueCount() + " queues, db=" + config.dbPath());
 
         Database database = new Database(Database.fileUrl(config.dbPath()));
+        final Database databaseForHook = database;
         database.initialize();
 
         ModificationRepository modifications = new JdbcModificationRepository(database);
@@ -63,15 +72,67 @@ public final class Main {
                 sessions, modifications, sessionStore, System.out, System.err, config);
         processor.start();
 
-        // Shutdown hook: unblock the STDIN reader and drain the queues,
-        // exactly like EXIT() does. Idempotent with the main flow.
+        final Thread mainThread = Thread.currentThread();
+
+        // Shutdown hook: signal the reader, give it a moment to drain
+        // lines already available in STDIN, and only then close STDIN
+        // to unblock it if it is still waiting for input. Then wait
+        // briefly for the reader to finish its own drain-and-stop
+        // shutdown (awaitTermination + closeWorkerConnections in the
+        // finally block below). If the reader is stuck, fall back to
+        // the same drain-and-stop path from the hook itself.
+        //
+        // The second join is deliberately short (500 ms, not the
+        // 10 s worker timeout): closing System.in does NOT reliably
+        // unblock a thread blocked in readLine() on a pipe on Linux,
+        // so waiting the full timeout here would make every SIGTERM
+        // take 10 s. A reader that is still alive after that is
+        // blocked on an empty pipe with nothing left to drain, so
+        // the hook can safely drain the queues itself and let the
+        // JVM halt the blocked reader.
+        //
+        // The hook MUST wait: once a shutdown hook returns, the JVM
+        // halts, even if the main thread is still blocked in
+        // readLine() and its finally block would never run. Enqueuing
+        // EXIT() alone loses every command still queued, and an
+        // unclosed H2 connection can lose already-written data that
+        // the MVStore has not flushed yet.
+        //
+        // Logging here uses System.err directly, not java.util.logging:
+        // LogManager installs its own shutdown hook that closes the
+        // logging handlers, so a Logger call from this hook can be
+        // silently lost depending on which hook runs first.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            processor.prepareShutdown();
             try {
-                System.in.close();
-            } catch (IOException ignored) {
-                // The reader is ending anyway; nothing left to report to.
+                mainThread.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-            processor.requestShutdown();
+            if (mainThread.isAlive()) {
+                try {
+                    System.in.close();
+                } catch (IOException ignored) {
+                    // The reader is ending anyway; nothing left to report to.
+                }
+                try {
+                    mainThread.join(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (mainThread.isAlive()) {
+                processor.requestShutdown();
+                try {
+                    processor.awaitTermination();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    System.err.println("WARNING: shutdown hook interrupted while waiting for workers");
+                } finally {
+                    databaseForHook.closeWorkerConnections();
+                }
+            }
+            System.err.println("shutdown hook complete");
         }, "shutdown-hook"));
 
         try {
@@ -85,6 +146,24 @@ public final class Main {
                     Command command = CommandParser.parse(line);
                     processor.submit(command);
                     if (command instanceof Command.Exit) {
+                        break;
+                    }
+                    if (processor.isShutdownRequested()) {
+                        // SIGTERM / Ctrl+C arrived while reading: drain
+                        // lines that are already available in STDIN
+                        // (sent before the signal), then stop instead
+                        // of blocking for input that may never come.
+                        // Bounded so a writer that keeps sending after
+                        // the signal cannot delay shutdown forever.
+                        long deadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(500);
+                        while (reader.ready() && System.nanoTime() < deadline) {
+                            String drained = reader.readLine();
+                            if (drained == null) {
+                                break;
+                            }
+                            processor.submit(CommandParser.parse(drained));
+                        }
                         break;
                     }
                 }

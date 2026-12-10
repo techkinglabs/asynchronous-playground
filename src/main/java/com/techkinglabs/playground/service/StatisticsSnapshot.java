@@ -7,7 +7,9 @@ import java.util.Map;
  *
  * <p>{@code modificationsPerUser} contains an entry for every user that has
  * ever recorded a modification (including users who have since logged out),
- * sorted by user id so the output is deterministic.</p>
+ * plus every currently logged-in user (with {@code 0} if they have not
+ * modified anything yet), sorted by user id so the output is deterministic.
+ * A user who logged out without ever modifying anything does not appear.</p>
  */
 public record StatisticsSnapshot(
         int loggedInUsers,

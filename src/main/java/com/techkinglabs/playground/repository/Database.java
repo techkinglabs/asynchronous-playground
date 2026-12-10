@@ -110,8 +110,39 @@ public final class Database {
         }
     }
 
-    /** Build the file-based JDBC URL for a base path without extension. */
+    /**
+     * Build the file-based JDBC URL for a base path without extension.
+     *
+     * <p>H2 rejects an implicitly relative path such as {@code data/db}
+     * (error 90011: "A file path that is implicitly relative to the
+     * current working directory is not allowed"). It accepts an
+     * explicitly relative path ({@code ./data/db}, {@code ../db}), an
+     * absolute path, or {@code ~/name}. A bare relative path is
+     * therefore normalised to {@code ./<path>} here, so
+     * {@code db.path=data/db} and {@code db.path=./data/db} mean the
+     * same thing and neither crashes the application at startup.</p>
+     *
+     * <p>{@code DB_CLOSE_ON_EXIT=FALSE} is essential, not cosmetic.
+     * By default H2 registers its own shutdown hook that closes the
+     * database when the VM starts shutting down. That hook runs
+     * concurrently with ours, so on SIGTERM / Ctrl+C it closes the
+     * database while the workers are still draining the queues:
+     * their writes then fail with "Database is already closed"
+     * (90121) or "open in exclusive mode" (90135) and the
+     * modifications are lost. Disabling the automatic close makes
+     * the explicit {@link #closeWorkerConnections()} after
+     * {@code awaitTermination()} the only close, so no write can
+     * race with a shutdown close.</p>
+     */
     public static String fileUrl(String basePath) {
-        return "jdbc:h2:file:" + basePath;
+        String path = basePath.trim();
+        boolean explicit = path.startsWith("./") || path.startsWith("../")
+                || path.startsWith("/") || path.startsWith("~")
+                || path.startsWith("\\")
+                || path.matches("^[A-Za-z]:.*");
+        if (!explicit) {
+            path = "./" + path;
+        }
+        return "jdbc:h2:file:" + path + ";DB_CLOSE_ON_EXIT=FALSE";
     }
 }
