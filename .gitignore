@@ -1,0 +1,10 @@
+target/
+*.db
+*.db.lock.db
+*.trace.db
+data/
+*.log
+.idea/
+*.iml
+.DS_Store
+dependency-reduced-pom.xml
