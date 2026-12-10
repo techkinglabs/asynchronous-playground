@@ -19,10 +19,15 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -252,18 +257,20 @@ class AsyncCommandProcessorTest {
         }
     }
 
-    /** A repository that blocks forever and ignores interrupts: its worker never stops. */
+    /** A repository that blocks until released, ignoring interrupts: its worker never stops on its own. */
     private static final class UnstoppableRepository implements ModificationRepository {
         final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
 
         @Override
         public void recordModification(String userId, Instant createdAt) {
             entered.countDown();
-            while (true) {
+            while (release.getCount() > 0) {
                 try {
-                    new CountDownLatch(1).await();
+                    release.await();
                 } catch (InterruptedException ignored) {
-                    // Deliberately ignored: this worker never stops.
+                    // Deliberately ignored: interrupts must not stop
+                    // this worker — only release() may.
                 }
             }
         }
@@ -413,13 +420,17 @@ class AsyncCommandProcessorTest {
         assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
                 "worker should be stuck in the repository");
         // The worker ignores interrupts, so both phases time out
-        // (about 2 s) and awaitTermination must say so. The stuck
-        // worker thread is left behind on purpose: that is exactly
-        // the situation the boolean reports.
+        // (about 2 s) and awaitTermination must say so.
         assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
             assertFalse(processor.awaitTermination());
             return null;
         });
+        // Clean up: release the worker and let it die on EXIT, so
+        // the test leaves no thread behind. The boolean above
+        // already proved the worker would not stop on its own.
+        modifications.release.countDown();
+        processor.submit(new Command.Exit());
+        assertTrue(processor.awaitTermination());
     }
 
     @Test
@@ -429,5 +440,48 @@ class AsyncCommandProcessorTest {
                 new ByteArrayOutputStream(), new ByteArrayOutputStream());
         processor.submit(new Command.Exit());
         assertTrue(processor.awaitTermination());
+    }
+
+    @Test
+    void requestShutdownSucceedsWhileProducerBlockedInPut() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "1");
+        props.setProperty("queue.capacity", "2");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        StuckRepository modifications = new StuckRepository(1);
+        AsyncCommandProcessor processor = processorWithConfig(new SessionService(),
+                modifications, new InMemorySessionRepository(), outBytes, errBytes, props);
+
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef")); // worker gets stuck here
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "worker should be stuck in the repository");
+        processor.submit(new Command.DataModify("jozef")); // queue size 1
+        processor.submit(new Command.DataModify("jozef")); // queue size 2 = full
+
+        // A producer blocked in put() on the full queue, holding no
+        // lock any more, must not block shutdown: requestShutdown()
+        // (what the shutdown hook calls) has to return even while
+        // the producer is stuck. With submit() synchronised, the
+        // hook would wait for the producer's monitor forever.
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> blocked = pool.submit(
+                    () -> processor.submit(new Command.DataModify("jozef")));
+            assertThrows(TimeoutException.class,
+                    () -> blocked.get(300, TimeUnit.MILLISECONDS),
+                    "submit must block while the queue is full");
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                processor.requestShutdown();
+                return null;
+            });
+            modifications.release.countDown(); // let the worker drain the queue
+            blocked.get(5, TimeUnit.SECONDS); // producer unblocks once a slot frees
+            assertTrue(processor.awaitTermination(), "workers should stop after the interrupt");
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

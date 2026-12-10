@@ -208,15 +208,34 @@ public final class AsyncCommandProcessor {
     /**
      * Route a command to its queue and enqueue it. This method is the
      * single router: callers must use one producer thread (in
-     * production the STDIN reader). It is synchronised so that even
-     * an accidental second producer cannot corrupt the routing map.
+     * production the STDIN reader).
+     *
+     * <p>Only the routing decision is synchronised (see
+     * {@link #route}); the blocking {@code put()} happens outside
+     * any lock. Holding a lock across a blocking queue operation
+     * would deadlock shutdown: a router blocked in {@code put()}
+     * on a full queue (stuck worker) holds the monitor, and the
+     * shutdown hook's {@code requestShutdown()} needs that same
+     * monitor to broadcast {@code EXIT()} — neither side can ever
+     * proceed. With the lock split, the hook can always broadcast
+     * {@code EXIT()} and the JVM can halt once the hook returns,
+     * even while the router is still blocked in {@code put()}.</p>
      *
      * <p>Enqueueing blocks while the target queue is full (backpressure)
      * and never drops a command. {@code STATS()} waits for the global
      * barrier before printing; {@code EXIT()} is broadcast to every
      * queue.</p>
+     *
+     * <p>One documented race remains: a command that is already
+     * mid-submit when shutdown starts can land behind the
+     * {@code EXIT()} marker in its queue and never be processed.
+     * That is equivalent to the existing "command ignored,
+     * processor is shutting down" behaviour — it was submitted
+     * while shutdown was already in progress — only silent
+     * instead of logged. No lock can close this window, because
+     * {@link BlockingQueue} offers no atomic "put if not closed".</p>
      */
-    public synchronized void submit(Command command) {
+    public void submit(Command command) {
         if (!running && !(command instanceof Command.Exit)) {
             log.warning("command ignored, processor is shutting down: " + command);
             return;
@@ -324,8 +343,13 @@ public final class AsyncCommandProcessor {
      * Sticky assignment, created only here, in the router, at enqueue
      * time. Picks the least-loaded queue by
      * {@code queue.size() + assignedUsers}; ties go to the lowest index.
+     *
+     * <p>Synchronised: this is the only place that touches the
+     * routing map and the assigned-user counts, and it is also the
+     * only lock {@link #submit} needs — the blocking {@code put()}
+     * that follows it runs outside this lock (see {@link #submit}).</p>
      */
-    private int route(String userId) {
+    private synchronized int route(String userId) {
         Integer existing = routing.get(userId);
         if (existing != null) {
             return existing;

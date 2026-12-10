@@ -159,6 +159,21 @@ shutdown is reported on STDERR as a warning instead of passing
 as a clean one. Never closing on `false` would trade a possibly
 lost write for a guaranteed hang.
 
+One more shutdown deadlock was in the router itself:
+`submit()` used to be `synchronized` while the blocking
+`put()` ran inside it. A router blocked in `put()` on a full
+queue (stuck worker) held the monitor, and the shutdown hook's
+`requestShutdown()` needed that same monitor to broadcast
+`EXIT()` — neither side could ever proceed, not even SIGTERM.
+Now only the routing decision is synchronised (the routing
+map); the blocking `put()` runs outside any lock, so the hook
+can always broadcast `EXIT()` and the JVM can halt once the
+hook returns, even while the router is still blocked in
+`put()`. The one race this leaves — a command mid-submit when
+shutdown starts landing behind the `EXIT()` marker — is
+documented in `AsyncCommandProcessor.submit()`; it is
+equivalent to the existing "command ignored during shutdown".
+
 ## Why one H2 database with N connections, not N databases?
 
 Each worker needs its own JDBC `Connection` because a connection is
