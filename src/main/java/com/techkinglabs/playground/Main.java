@@ -128,12 +128,17 @@ public final class Main {
             Database database = databaseRef.get();
             if (mainThread.isAlive() && processor != null) {
                 processor.requestShutdown();
+                boolean terminated = false;
                 try {
-                    processor.awaitTermination();
+                    terminated = processor.awaitTermination();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     System.err.println("WARNING: shutdown hook interrupted while waiting for workers");
                 } finally {
+                    if (!terminated) {
+                        System.err.println("WARNING: not all workers terminated within timeout; "
+                                + "closing database connections anyway, in-flight writes may be lost");
+                    }
                     if (database != null) {
                         database.closeWorkerConnections();
                     }
@@ -158,6 +163,9 @@ public final class Main {
         processorRef.set(processor);
         processor.start();
 
+        // Declared outside the try: the finally block below needs it
+        // even if the reader loop or the shutdown throws first.
+        boolean terminated = false;
         try {
             // Router: read STDIN and nothing else. Parsing never throws,
             // invalid lines become Invalid commands and are logged by the
@@ -200,8 +208,12 @@ public final class Main {
             if (processor.isRunning()) {
                 processor.submit(new Command.Exit());
             }
-            processor.awaitTermination();
+            terminated = processor.awaitTermination();
         } finally {
+            if (!terminated) {
+                System.err.println("WARNING: not all workers terminated within timeout; "
+                        + "closing database connections anyway, in-flight writes may be lost");
+            }
             database.closeWorkerConnections();
             LOG.info("shutdown complete");
         }

@@ -79,6 +79,21 @@ Only then is the snapshot taken (STATS) or shutdown completed
 single producer: no new user command can be submitted between the
 marker being enqueued to queue 0 and to queue N-1.
 
+The wait is bounded: markers are enqueued with a time-limited
+`offer()` under one shared deadline
+(`shutdown.timeout.seconds`), never with a blocking `put()` — a
+stuck worker with a full queue would otherwise hang the router
+forever before the timeout even started, and the router holds
+the submit lock while waiting, so even SIGTERM could not get an
+`EXIT()` through. If the barrier does not complete in time,
+`STATS()` is not printed at all (an error goes to STDERR
+instead): printing the partial snapshot as valid statistics
+would contradict the consistency the barrier exists for. The
+user can simply run `STATS()` again once the workers recover.
+The same bounded `offer()` is used for the `EXIT()` broadcast:
+a worker that never receives `EXIT()` is interrupted by
+`awaitTermination()` instead of hanging shutdown.
+
 ## Shutdown: EXIT(), EOF, and SIGTERM / Ctrl+C
 
 `EXIT()` and EOF drain the same way, but a signal does not go
@@ -132,6 +147,17 @@ and the modifications were lost. `Database.fileUrl()` therefore
 sets `DB_CLOSE_ON_EXIT=FALSE`; the explicit
 `closeWorkerConnections()` after `awaitTermination()` is the
 only close.
+
+`awaitTermination()` reports whether the workers really stopped:
+it returns `true` only if every worker terminated. If it returns
+`false`, the connections are still closed, but loudly and
+deliberately: a worker stuck in a JDBC call does not respond to
+`interrupt()`, and not closing at all would leave non-daemon
+workers hanging the JVM forever. Closing may fail the worker's
+in-flight write (which `writeSafely()` logs), so the forced
+shutdown is reported on STDERR as a warning instead of passing
+as a clean one. Never closing on `false` would trade a possibly
+lost write for a guaranteed hang.
 
 ## Why one H2 database with N connections, not N databases?
 

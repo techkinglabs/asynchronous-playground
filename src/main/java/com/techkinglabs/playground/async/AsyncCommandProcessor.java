@@ -58,10 +58,17 @@ import java.util.logging.Logger;
  *
  * <p>{@code STATS()} and {@code EXIT()} are global barriers. The
  * router sends a {@link Command.Barrier} marker to every queue and
- * waits until every worker has drained everything ahead of the
- * marker; only then is the snapshot taken (for {@code STATS()}) or
- * shutdown completed (for {@code EXIT()}). Statistics are therefore
- * never partial or stale.</p>
+ * waits — at most {@code shutdown.timeout.seconds} in total — until
+ * every worker has drained everything ahead of the marker; only
+ * then is the snapshot taken (for {@code STATS()}) or shutdown
+ * completed (for {@code EXIT()}). If the barrier does not complete
+ * in time, {@code STATS()} is not printed at all (and an error is
+ * logged to {@code STDERR}) instead of printing partial
+ * statistics, so printed statistics are never partial or stale.
+ * Markers are enqueued with a time-limited {@code offer()} under
+ * one shared deadline, never with a blocking {@code put()}: a
+ * stuck worker with a full queue must not hang the router
+ * forever before the timeout even starts.</p>
  *
  * <p>Queues are bounded ({@code queue.capacity}); {@link #submit}
  * blocks when a queue is full instead of silently dropping a command.
@@ -273,8 +280,17 @@ public final class AsyncCommandProcessor {
      * 10 s x 2 phases = 160 s for a configured 10 s timeout), so
      * the total wait here is at most two timeouts, not one per
      * worker.</p>
+     *
+     * @return {@code true} if every worker terminated, {@code false}
+     *         if at least one is still alive after both phases.
+     *         Callers must handle {@code false} explicitly: closing
+     *         the database under a still-running worker can fail
+     *         its in-flight write, but not closing at all would
+     *         leave non-daemon workers hanging the JVM forever.
+     *         The intended policy is to log the forced shutdown
+     *         loudly and close anyway — see {@code Main}.
      */
-    public void awaitTermination() throws InterruptedException {
+    public boolean awaitTermination() throws InterruptedException {
         joinAll(System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds));
         for (Thread worker : workers) {
             if (worker.isAlive()) {
@@ -282,6 +298,12 @@ public final class AsyncCommandProcessor {
             }
         }
         joinAll(System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds));
+        for (Thread worker : workers) {
+            if (worker.isAlive()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Join every worker until the shared deadline, then give up on the rest. */
@@ -328,13 +350,36 @@ public final class AsyncCommandProcessor {
 
     /** Send a barrier to every queue, wait for all workers to drain, then print. */
     private void printStatsAfterBarrier() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds);
         CountDownLatch drained = new CountDownLatch(queueCount);
+        boolean allEnqueued = true;
         for (int i = 0; i < queueCount; i++) {
-            queues.get(i).put(new Command.Barrier(drained));
+            long remaining = deadline - System.nanoTime();
+            // Time-limited offer, never a blocking put: with a stuck
+            // worker and a full queue, put() would block forever and
+            // the await() timeout below would never even start.
+            // Markers already enqueued before a failure are harmless:
+            // the workers process them later and count down a latch
+            // nobody waits on any more.
+            if (remaining <= 0
+                    || !queues.get(i).offer(new Command.Barrier(drained),
+                            remaining, TimeUnit.NANOSECONDS)) {
+                allEnqueued = false;
+                break;
+            }
         }
-        boolean allDrained = drained.await(shutdownTimeoutSeconds, TimeUnit.SECONDS);
+        boolean allDrained = false;
+        if (allEnqueued) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining > 0) {
+                allDrained = drained.await(remaining, TimeUnit.NANOSECONDS);
+            }
+        }
         if (!allDrained) {
-            log.warning("STATS barrier timed out; statistics may be partial");
+            // Never print a partial snapshot as valid STATS: the
+            // user can run STATS() again once the workers recover.
+            log.warning("STATS barrier timed out; statistics not printed");
+            return;
         }
         out.println(sessions.snapshot().format());
         out.flush();
@@ -345,8 +390,19 @@ public final class AsyncCommandProcessor {
             return;
         }
         running = false;
+        // Same time-limited offer as the barrier: a blocking put()
+        // here could hang shutdown forever on a stuck worker with
+        // a full queue. A worker that never receives EXIT is
+        // interrupted by awaitTermination() instead.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds);
         for (int i = 0; i < queueCount; i++) {
-            queues.get(i).put(new Command.Exit());
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0
+                    || !queues.get(i).offer(new Command.Exit(),
+                            remaining, TimeUnit.NANOSECONDS)) {
+                log.warning("could not enqueue EXIT to queue " + i
+                        + " within timeout; worker will be interrupted during shutdown");
+            }
         }
     }
 

@@ -213,9 +213,10 @@ class AsyncCommandProcessorTest {
         assertTrue(errBytes.toString(StandardCharsets.UTF_8).contains("database write failed"));
     }
 
-    /** A repository that blocks every worker in recordModification until interrupted. */
+    /** A repository that blocks every worker in recordModification until released or interrupted. */
     private static final class StuckRepository implements ModificationRepository {
         final CountDownLatch entered;
+        final CountDownLatch release = new CountDownLatch(1);
 
         StuckRepository(int workers) {
             entered = new CountDownLatch(workers);
@@ -225,13 +226,45 @@ class AsyncCommandProcessorTest {
         public void recordModification(String userId, Instant createdAt) {
             entered.countDown();
             try {
-                // Never released on purpose: the only way out is the
-                // interrupt from awaitTermination.
-                new CountDownLatch(1).await();
+                // Blocked until the test releases it — or until the
+                // interrupt from awaitTermination() arrives.
+                release.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 // Return normally: the worker then takes EXIT (or is
                 // interrupted out of take()) and dies cleanly.
+            }
+        }
+
+        @Override
+        public long totalCount() {
+            return 0;
+        }
+
+        @Override
+        public long countForUser(String userId) {
+            return 0;
+        }
+
+        @Override
+        public Map<String, Long> countPerUser() {
+            return Map.of();
+        }
+    }
+
+    /** A repository that blocks forever and ignores interrupts: its worker never stops. */
+    private static final class UnstoppableRepository implements ModificationRepository {
+        final CountDownLatch entered = new CountDownLatch(1);
+
+        @Override
+        public void recordModification(String userId, Instant createdAt) {
+            entered.countDown();
+            while (true) {
+                try {
+                    new CountDownLatch(1).await();
+                } catch (InterruptedException ignored) {
+                    // Deliberately ignored: this worker never stops.
+                }
             }
         }
 
@@ -282,5 +315,119 @@ class AsyncCommandProcessorTest {
             processor.awaitTermination();
             return null;
         });
+    }
+
+    private AsyncCommandProcessor processorWithConfig(SessionService sessions,
+                                                      ModificationRepository modifications,
+                                                      SessionRepository sessionStore,
+                                                      ByteArrayOutputStream outBytes,
+                                                      ByteArrayOutputStream errBytes,
+                                                      Properties props) {
+        AppConfig config = AppConfig.from(props, new Properties());
+        AsyncCommandProcessor processor = new AsyncCommandProcessor(
+                sessions, modifications, sessionStore,
+                new PrintStream(outBytes, true, StandardCharsets.UTF_8),
+                new PrintStream(errBytes, true, StandardCharsets.UTF_8),
+                config);
+        processor.start();
+        return processor;
+    }
+
+    @Test
+    void statsBarrierTimeoutDoesNotPrintPartialStatistics() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "1");
+        props.setProperty("queue.capacity", "100");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        StuckRepository modifications = new StuckRepository(1);
+        AsyncCommandProcessor processor = processorWithConfig(new SessionService(),
+                modifications, new InMemorySessionRepository(), outBytes, errBytes, props);
+
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef")); // worker gets stuck here
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "worker should be stuck in the repository");
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            processor.submit(new Command.Stats());
+            return null;
+        });
+
+        assertFalse(outBytes.toString(StandardCharsets.UTF_8).contains("STATS:"),
+                "a timed-out barrier must not print partial statistics as valid STATS");
+        assertTrue(errBytes.toString(StandardCharsets.UTF_8).contains("statistics not printed"));
+
+        processor.submit(new Command.Exit());
+        assertTrue(processor.awaitTermination(), "workers should stop after the interrupt");
+    }
+
+    @Test
+    void statsBarrierDoesNotBlockForeverOnFullQueue() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "1");
+        props.setProperty("queue.capacity", "2");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        StuckRepository modifications = new StuckRepository(1);
+        AsyncCommandProcessor processor = processorWithConfig(new SessionService(),
+                modifications, new InMemorySessionRepository(), outBytes, errBytes, props);
+
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef")); // worker gets stuck here
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "worker should be stuck in the repository");
+        processor.submit(new Command.DataModify("jozef")); // queue size 1
+        processor.submit(new Command.DataModify("jozef")); // queue size 2 = full
+        // A blocking put() of the barrier marker would hang here
+        // forever; the time-limited offer must give up after 1 s.
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            processor.submit(new Command.Stats());
+            return null;
+        });
+
+        assertFalse(outBytes.toString(StandardCharsets.UTF_8).contains("STATS:"),
+                "a barrier that could not be enqueued must not print partial statistics");
+        assertTrue(errBytes.toString(StandardCharsets.UTF_8).contains("statistics not printed"));
+
+        modifications.release.countDown(); // let the worker drain the queue
+        processor.submit(new Command.Exit());
+        assertTrue(processor.awaitTermination(), "workers should stop once released");
+    }
+
+    @Test
+    void awaitTerminationReturnsFalseWhenWorkerNeverStops() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "1");
+        props.setProperty("queue.capacity", "100");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        UnstoppableRepository modifications = new UnstoppableRepository();
+        AsyncCommandProcessor processor = processorWithConfig(new SessionService(),
+                modifications, new InMemorySessionRepository(), outBytes, errBytes, props);
+
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef")); // worker never comes back
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "worker should be stuck in the repository");
+        // The worker ignores interrupts, so both phases time out
+        // (about 2 s) and awaitTermination must say so. The stuck
+        // worker thread is left behind on purpose: that is exactly
+        // the situation the boolean reports.
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertFalse(processor.awaitTermination());
+            return null;
+        });
+    }
+
+    @Test
+    void awaitTerminationReturnsTrueWhenWorkersStop() throws InterruptedException {
+        AsyncCommandProcessor processor = processorWith(new SessionService(),
+                new InMemoryModificationRepository(), new InMemorySessionRepository(),
+                new ByteArrayOutputStream(), new ByteArrayOutputStream());
+        processor.submit(new Command.Exit());
+        assertTrue(processor.awaitTermination());
     }
 }

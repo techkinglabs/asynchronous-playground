@@ -53,7 +53,7 @@ for `db.path`:
 | `LOGIN(user_id)` | Log in a user. A user who is already logged in cannot log in again (ignored, warning on STDERR). |
 | `LOGOUT(user_id)` | Log out a user. A user who is not logged in cannot be logged out (ignored, warning on STDERR). |
 | `DATA_MODIFY(user_id)` | Record one data modification for a logged-in user. Ignored when the user is not logged in. Multiple commands produce multiple entries. |
-| `STATS()` | Print the number of currently logged-in users, the total number of modifications, and modifications per user. |
+| `STATS()` | Print the number of currently logged-in users, the total number of modifications, and modifications per user. If the barrier does not complete within the timeout, nothing is printed and an error goes to STDERR instead of partial statistics. |
 | `EXIT()` | Drain all queues, wait for pending database writes, then terminate gracefully. |
 
 `user_id` is any non-empty string without spaces and is case-sensitive
@@ -105,8 +105,10 @@ Producer-consumer with a dynamic queue load balancer, no frameworks:
   process, across logouts and re-logins), and new users are assigned
   to the least-loaded queue by `queue.size() + assignedUsers`.
   `STATS()` and `EXIT()` are global barriers: the router sends a
-  marker to every queue and waits until all workers have drained
-  everything ahead of it.
+  marker to every queue and waits — at most
+  `shutdown.timeout.seconds` in total — until all workers have
+  drained everything ahead of it. If the barrier does not complete
+  in time, `STATS()` is not printed and an error goes to STDERR.
 
 ### Why a router + N queues, and why sticky?
 
