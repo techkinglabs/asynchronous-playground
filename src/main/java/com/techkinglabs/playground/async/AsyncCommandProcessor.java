@@ -93,7 +93,7 @@ public final class AsyncCommandProcessor {
 
     /**
      * userId -&gt; queue index. Written only by the router thread
-     * (inside synchronised {@link #submit}), never deleted.
+     * (inside synchronised {@link #route}), never deleted.
      */
     private final ConcurrentHashMap<String, Integer> routing = new ConcurrentHashMap<>();
 
@@ -446,35 +446,44 @@ public final class AsyncCommandProcessor {
                 Command command = queue.take();
                 dispatch(command);
                 if (command instanceof Command.Exit) {
-                    reportStrandedCommands(index, queue);
+                    reportStrandedCommands(index, queue, "behind EXIT()");
                     break;
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.warning("worker-" + index + " interrupted, shutting down");
+            reportStrandedCommands(index, queue, "after interrupt");
         }
     }
 
     /**
-     * Report commands stranded behind the {@code EXIT()} marker.
-     * Everything ahead of {@code EXIT()} was already processed
-     * (FIFO), so whatever is still queued was enqueued while
-     * shutdown was already in progress and will never be
-     * processed — the worker is dying now. Drain and log it on
-     * STDERR instead of losing it silently.
+     * Report commands stranded in the queue. Everything ahead of
+     * {@code EXIT()} was already processed (FIFO), so whatever is
+     * still queued when the worker takes {@code EXIT()} was
+     * enqueued while shutdown was already in progress and will
+     * never be processed. The same holds for a worker dying on
+     * interrupt: without this call a forced shutdown would lose
+     * queued commands without naming how many. Drain and log
+     * them on STDERR instead of losing them silently.
+     *
+     * <p>{@code where} says how the commands got stranded —
+     * "behind EXIT()" on the normal path, "after interrupt"
+     * on the forced path — because on the forced path
+     * {@code EXIT()} was often never placed at all (its
+     * {@code offer()} timed out on the full queue).</p>
      *
      * <p>A command whose {@code put()} completes after this
      * drain is still missed; that window is one {@code put()}
      * long and cannot be closed without holding a lock across
      * {@code put()}, which would deadlock shutdown again.</p>
      */
-    private void reportStrandedCommands(int index, BlockingQueue<Command> queue) {
+    private void reportStrandedCommands(int index, BlockingQueue<Command> queue, String where) {
         List<Command> stranded = drainStranded(queue);
         if (!stranded.isEmpty()) {
             log.warning("worker-" + index + " shutting down with "
-                    + stranded.size() + " command(s) stranded behind EXIT(), they will not be processed: "
-                    + stranded);
+                    + stranded.size() + " command(s) stranded " + where
+                    + ", they will not be processed: " + stranded);
         }
     }
 

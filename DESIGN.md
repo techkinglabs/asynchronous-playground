@@ -178,9 +178,13 @@ enqueued, while this one is enqueued and never processed. It
 is acceptable only because shutdown was already in progress,
 and it is now explicit: the worker that takes `EXIT()` drains
 whatever is left behind the marker and logs it on STDERR, so
-the loss is reported instead of silent. (A command whose
-`put()` completes after that drain is still missed; that
-window is one `put()` long.)
+the loss is reported instead of silent. A worker that dies on
+interrupt does the same ("stranded after interrupt"). Only a
+worker that never responds to interrupt at all — stuck forever
+in a non-interruptible call — leaves its queue unreported; the
+JVM then halts with the hook. (A command whose `put()`
+completes after that drain is still missed; that window is
+one `put()` long.)
 
 ## Why one H2 database with N connections, not N databases?
 

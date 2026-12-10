@@ -488,6 +488,41 @@ class AsyncCommandProcessorTest {
     }
 
     @Test
+    void forcedShutdownReportsStrandedCommands() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("queue.count", "1");
+        props.setProperty("queue.capacity", "2");
+        props.setProperty("shutdown.timeout.seconds", "1");
+        ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        StuckRepository modifications = new StuckRepository(1);
+        AsyncCommandProcessor processor = processorWithConfig(new SessionService(),
+                modifications, new InMemorySessionRepository(), outBytes, errBytes, props);
+
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef")); // worker gets stuck here
+        assertTrue(modifications.entered.await(5, TimeUnit.SECONDS),
+                "worker should be stuck in the repository");
+        processor.submit(new Command.DataModify("jozef")); // queue size 1
+        processor.submit(new Command.DataModify("jozef")); // queue size 2 = full
+
+        // EXIT cannot be placed: the queue is full and the worker
+        // is stuck, so the offer times out and the worker is
+        // interrupted by awaitTermination(). The interrupt releases
+        // the stuck repository (it returns and re-sets the flag),
+        // take() then throws, and the worker must report the two
+        // commands still queued instead of dying silently. No
+        // release() call: the interrupt is the release.
+        processor.submit(new Command.Exit());
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertTrue(processor.awaitTermination());
+            return null;
+        });
+        assertTrue(errBytes.toString().contains("2 command(s) stranded after interrupt"),
+                "forced shutdown must report the stranded commands, got: " + errBytes);
+    }
+
+    @Test
     void drainStrandedReturnsQueuedCommands() {
         BlockingQueue<Command> queue = new LinkedBlockingQueue<>();
         queue.add(new Command.DataModify("jozef"));
