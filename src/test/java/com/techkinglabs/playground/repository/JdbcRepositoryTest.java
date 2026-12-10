@@ -1,5 +1,6 @@
 package com.techkinglabs.playground.repository;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,11 @@ class JdbcRepositoryTest {
         database.initialize();
         modifications = new JdbcModificationRepository(database);
         sessions = new JdbcSessionRepository(database);
+    }
+
+    @AfterEach
+    void tearDown() {
+        database.closeWorkerConnections();
     }
 
     @Test

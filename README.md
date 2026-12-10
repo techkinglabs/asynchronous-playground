@@ -31,6 +31,19 @@ java -jar target/asynchronous-playground-1.0.0.jar ./data/my-playground
 Type commands, one per line. `STDOUT` is reserved for `STATS()` output,
 warnings and errors go to `STDERR`, so the application stays scriptable.
 
+## Configuration
+
+`src/main/resources/application.properties`, overridable with JVM system
+properties (`-Dqueue.count=4`) and with the first command-line argument
+for `db.path`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `queue.count` | `8` | Number of worker queues (and worker threads). |
+| `queue.capacity` | `1000` | Capacity of each worker queue. The router blocks when a queue is full (backpressure) instead of dropping commands. |
+| `db.path` | `./data/playground` | H2 database base path, without extension. |
+| `shutdown.timeout.seconds` | `10` | Seconds to wait for the STATS barrier and for worker shutdown. |
+
 ## Supported commands
 
 | Command | Meaning |
@@ -39,7 +52,7 @@ warnings and errors go to `STDERR`, so the application stays scriptable.
 | `LOGOUT(user_id)` | Log out a user. A user who is not logged in cannot be logged out (ignored, warning on STDERR). |
 | `DATA_MODIFY(user_id)` | Record one data modification for a logged-in user. Ignored when the user is not logged in. Multiple commands produce multiple entries. |
 | `STATS()` | Print the number of currently logged-in users, the total number of modifications, and modifications per user. |
-| `EXIT()` | Drain the queue, wait for pending database writes, then terminate gracefully. |
+| `EXIT()` | Drain all queues, wait for pending database writes, then terminate gracefully. |
 
 `user_id` is any non-empty string without spaces and is case-sensitive
 (`Jozef` and `jozef` are different users). Invalid commands are logged to
@@ -67,35 +80,51 @@ modificationsPerUser: anna=0, jozef=2
 
 ## Architecture
 
-Producer-consumer, no frameworks:
+Producer-consumer with a dynamic queue load balancer, no frameworks:
 
 - **Main** — only wires dependencies and starts the application. No business logic.
+- **config** — `AppConfig` loads `application.properties` with plain
+  `java.util.Properties` and validates every value.
 - **command** — `Command` is a sealed interface with records
-  (`Login`, `Logout`, `DataModify`, `Stats`, `Exit`, `Invalid`).
-  `CommandParser` is a pure function `String -> Command` with no I/O.
+  (`Login`, `Logout`, `DataModify`, `Stats`, `Exit`, `Invalid`, plus
+  the internal `Barrier` marker). `CommandParser` is a pure function
+  `String -> Command` with no I/O.
 - **service** — `SessionService` is the thread-safe domain logic. State lives
-  in a `ConcurrentHashMap` plus `AtomicLong` counters; there is no
-  `synchronized` block over the whole map.
+  in a `ConcurrentHashMap` plus `AtomicLong` counters; login, logout
+  and record-modification are atomic per user under a striped lock,
+  so a modification can never slip in between a `LOGOUT` check and
+  its increment.
 - **repository** — `ModificationRepository` / `SessionRepository` interfaces,
   with in-memory implementations for tests and JDBC implementations for H2.
-- **async** — `AsyncCommandProcessor` owns the `LinkedBlockingQueue`,
-  a single dispatcher thread (preserves per-user ordering, e.g. `LOGIN`
-  before `DATA_MODIFY`) and a single-threaded database writer.
-  Database writes are submitted via `CompletableFuture` and never block
-  the dispatcher, except `STATS()` and `EXIT()`, which wait for pending
-  writes first.
+- **async** — `AsyncCommandProcessor` is the router + workers. The STDIN
+  reader thread routes each command at enqueue time to one of N
+  bounded queues; each queue has its own worker thread. Routing is
+  sticky (a user stays on the same queue for the lifetime of the
+  process, across logouts and re-logins), and new users are assigned
+  to the least-loaded queue by `queue.size() + assignedUsers`.
+  `STATS()` and `EXIT()` are global barriers: the router sends a
+  marker to every queue and waits until all workers have drained
+  everything ahead of it.
 
-### Why a single dispatcher + a single database writer?
+### Why a router + N queues, and why sticky?
 
 A JDBC `Connection` is not thread-safe, and two commands for the same user
-must not overtake each other. One dispatcher guarantees ordering, one
-database writer serialises persistence, and the in-memory state is still
-fully thread-safe on its own, so it can be used and tested concurrently.
+must not overtake each other. One queue per user-group preserves
+ordering while different users run in parallel. The router must assign
+at enqueue time — assigning at processing time would let a
+`DATA_MODIFY` arrive before its `LOGIN` has been assigned — and the
+assignment must be sticky, otherwise a re-login could move a user to
+another queue while the old queue still holds commands from the
+previous session. See `DESIGN.md` for the full trade-off discussion,
+including why this uses one H2 database with one connection per
+worker instead of N databases, and why not N processes.
 
 ### Persistence
 
 H2 embedded, file-based, accessed through plain JDBC only (no ORM).
-Tables:
+Each worker thread owns and reuses exactly one connection
+(thread confinement); the connection is never shared and never opened
+fresh per write. Tables:
 
 ```sql
 users(user_id VARCHAR PRIMARY KEY, logged_in BOOLEAN NOT NULL)
@@ -115,7 +144,12 @@ mvn test
 
 Covered: command parsing (including invalid input), `SessionService`
 (duplicate login, logout of a non-logged-in user, modification ignored
-when not logged in, multiple modifications), JDBC repositories against
-H2, the async processor end-to-end, and a concurrency test simulating
-many users and commands from several threads with `CountDownLatch` and
-an `ExecutorService`, verifying that no modification is lost.
+when not logged in, multiple modifications), the atomicity fix
+(modifications counted exactly when accepted under concurrent
+login/logout), JDBC repositories against H2, router behaviour (sticky
+assignment, least-loaded pick, re-login ordering), the STATS barrier
+across queues, bounded-queue backpressure, configuration validation,
+the async processor end-to-end, a concurrency test simulating many
+users and commands from several threads, and a real end-to-end test
+that pipes commands into `Main` and runs it twice against the same
+H2 file to verify restart persistence.

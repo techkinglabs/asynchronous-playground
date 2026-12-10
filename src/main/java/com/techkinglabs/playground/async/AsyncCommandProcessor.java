@@ -1,6 +1,7 @@
 package com.techkinglabs.playground.async;
 
 import com.techkinglabs.playground.command.Command;
+import com.techkinglabs.playground.config.AppConfig;
 import com.techkinglabs.playground.repository.ModificationRepository;
 import com.techkinglabs.playground.repository.SessionRepository;
 import com.techkinglabs.playground.service.SessionService;
@@ -10,76 +11,232 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 /**
- * Producer-consumer processing of commands.
+ * Producer-consumer processing of commands with a dynamic queue
+ * load balancer.
  *
- * <p>The main thread (the producer) only reads STDIN and offers commands
- * to the queue; it never touches state or the database. One dispatcher
- * thread takes commands from the queue in arrival order, so a
- * {@code LOGIN} can never be overtaken by a {@code DATA_MODIFY} for the
- * same user. Database writes are submitted to a single-threaded writer
- * via {@link CompletableFuture} and do not block the dispatcher —
- * except for {@code STATS()} and {@code EXIT()}, which first wait for
- * all pending writes, so statistics are never stale and {@code EXIT()}
- * never loses a write.</p>
+ * <h2>Design</h2>
+ * <p>The calling thread (in production: the STDIN reader in
+ * {@code Main}) is the <b>router</b>: {@link #submit(Command)} is the
+ * only place that assigns users to queues, and it does so at enqueue
+ * time. Because there is exactly one router, the assignment and the
+ * enqueue happen in input order, so a {@code LOGIN} can never be
+ * overtaken by a {@code DATA_MODIFY} for the same user.</p>
  *
- * <p>Invalid input and ignored commands are reported on {@code STDERR}
- * and never stop the loop. {@code STDOUT} is reserved for statistics.</p>
+ * <p>Assignment is <b>sticky</b>: once a user is assigned to a queue
+ * they stay there for the lifetime of the process. Routing is kept
+ * separate from login state — {@code LOGOUT} never deletes the
+ * assignment — so a re-login after a logout goes back to the same
+ * queue and cross-session ordering is preserved. A user that migrates
+ * queues between sessions could otherwise have a stale
+ * {@code DATA_MODIFY} from the old session processed after the new
+ * {@code LOGIN}.</p>
+ *
+ * <p>On first sight of a user the router picks the least-loaded queue.
+ * Load is {@code queue.size() + assignedUsers}, not queue size alone:
+ * queue size is an instantaneous, noisy figure (a burst of logins
+ * would all see the same empty queue and pile onto it — the herd
+ * effect), while the assigned-user count is stable. The metric is a
+ * heuristic for balancing, not a correctness property: correctness
+ * comes from stickiness, not from the pick.</p>
+ *
+ * <p>Each of the {@code N} queues has its own worker thread, which
+ * writes to the database synchronously through its own JDBC
+ * connection (thread confinement — see {@code Database}). There is
+ * no separate DB-writer executor: a worker <em>is</em> its queue's
+ * database writer.</p>
+ *
+ * <p>{@code STATS()} and {@code EXIT()} are global barriers. The
+ * router sends a {@link Command.Barrier} marker to every queue and
+ * waits until every worker has drained everything ahead of the
+ * marker; only then is the snapshot taken (for {@code STATS()}) or
+ * shutdown completed (for {@code EXIT()}). Statistics are therefore
+ * never partial or stale.</p>
+ *
+ * <p>Queues are bounded ({@code queue.capacity}); {@link #submit}
+ * blocks when a queue is full instead of silently dropping a command.
+ * Invalid input and ignored commands are reported on {@code STDERR}
+ * via {@code java.util.logging} and never stop the workers.
+ * {@code STDOUT} is reserved for statistics.</p>
  */
 public final class AsyncCommandProcessor {
 
-    private final BlockingQueue<Command> queue = new LinkedBlockingQueue<>();
     private final SessionService sessions;
     private final ModificationRepository modifications;
     private final SessionRepository sessionStore;
     private final PrintStream out;
-    private final PrintStream err;
+    private final Logger log;
 
-    /** Single-threaded writer: serialises all database access. */
-    private final ExecutorService dbWriter =
-            Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "db-writer");
-                thread.setDaemon(true);
-                return thread;
-            });
+    private final int queueCount;
+    private final int queueCapacity;
+    private final int shutdownTimeoutSeconds;
 
-    /** Futures of writes submitted by the dispatcher; dispatcher-owned. */
-    private final List<CompletableFuture<?>> pendingWrites = new ArrayList<>();
+    private final List<BlockingQueue<Command>> queues = new ArrayList<>();
+    private final List<Thread> workers = new ArrayList<>();
 
-    private final Thread dispatcher = new Thread(this::dispatchLoop, "dispatcher");
+    /**
+     * userId -&gt; queue index. Written only by the router thread
+     * (inside synchronised {@link #submit}), never deleted.
+     */
+    private final ConcurrentHashMap<String, Integer> routing = new ConcurrentHashMap<>();
+
+    /** Assigned users per queue; router-only, updated with the routing map. */
+    private final int[] assignedCounts;
+
     private volatile boolean running = true;
+    private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
 
+    /** Default configuration: 8 queues, capacity 1000, 10s shutdown timeout. */
     public AsyncCommandProcessor(SessionService sessions,
                                  ModificationRepository modifications,
                                  SessionRepository sessionStore,
                                  PrintStream out,
                                  PrintStream err) {
+        this(sessions, modifications, sessionStore, out, err, AppConfig.defaults());
+    }
+
+    public AsyncCommandProcessor(SessionService sessions,
+                                 ModificationRepository modifications,
+                                 SessionRepository sessionStore,
+                                 PrintStream out,
+                                 PrintStream err,
+                                 AppConfig config) {
         this.sessions = sessions;
         this.modifications = modifications;
         this.sessionStore = sessionStore;
         this.out = out;
-        this.err = err;
+        this.queueCount = config.queueCount();
+        this.queueCapacity = config.queueCapacity();
+        this.shutdownTimeoutSeconds = config.shutdownTimeoutSeconds();
+        this.assignedCounts = new int[queueCount];
+        for (int i = 0; i < queueCount; i++) {
+            queues.add(new LinkedBlockingQueue<>(queueCapacity));
+        }
+        this.log = loggerFor(err);
     }
 
-    /** Start the dispatcher thread. */
+    /**
+     * A per-instance logger writing to the given stream, so tests can
+     * capture warnings and production output still goes to STDERR.
+     * A shared static logger would accumulate handlers across
+     * instances; the identity-based name avoids that.
+     */
+    private static Logger loggerFor(PrintStream err) {
+        Logger logger = Logger.getLogger(
+                AsyncCommandProcessor.class.getName() + "@" + System.identityHashCode(err));
+        logger.setUseParentHandlers(false);
+        logger.setLevel(Level.ALL);
+        Handler handler = new Handler() {
+            @Override
+            public synchronized void publish(LogRecord record) {
+                if (!isLoggable(record)) {
+                    return;
+                }
+                err.println(record.getLevel() + ": " + record.getMessage());
+                err.flush();
+            }
+
+            @Override
+            public void flush() {
+                err.flush();
+            }
+
+            @Override
+            public void close() {
+                // The stream is owned by the caller; never close it here.
+            }
+        };
+        handler.setLevel(Level.ALL);
+        logger.addHandler(handler);
+        return logger;
+    }
+
+    /** Start all worker threads. */
     public void start() {
-        dispatcher.start();
+        for (int i = 0; i < queueCount; i++) {
+            final int index = i;
+            Thread worker = new Thread(() -> workerLoop(index), "worker-" + index);
+            workers.add(worker);
+            worker.start();
+        }
     }
 
-    /** Offer a command to the queue. Never blocks the caller for long. */
-    public void submit(Command command) {
-        queue.offer(command);
+    /** Number of worker queues. */
+    public int queueCount() {
+        return queueCount;
     }
 
-    /** Request shutdown and wait until the dispatcher has finished. */
-    public void awaitTermination() throws InterruptedException {
-        dispatcher.join();
+    /** Capacity of each worker queue. */
+    public int queueCapacity() {
+        return queueCapacity;
+    }
+
+    /** Queue currently assigned to a user, or -1 if not yet assigned. */
+    public int assignedQueue(String userId) {
+        Integer index = routing.get(userId);
+        return index == null ? -1 : index;
+    }
+
+    /** Current size of each worker queue (approximate, for tests/metrics). */
+    public int[] queueSizes() {
+        int[] sizes = new int[queueCount];
+        for (int i = 0; i < queueCount; i++) {
+            sizes[i] = queues.get(i).size();
+        }
+        return sizes;
+    }
+
+    /**
+     * Route a command to its queue and enqueue it. This method is the
+     * single router: callers must use one producer thread (in
+     * production the STDIN reader). It is synchronised so that even
+     * an accidental second producer cannot corrupt the routing map.
+     *
+     * <p>Enqueueing blocks while the target queue is full (backpressure)
+     * and never drops a command. {@code STATS()} waits for the global
+     * barrier before printing; {@code EXIT()} is broadcast to every
+     * queue.</p>
+     */
+    public synchronized void submit(Command command) {
+        if (!running && !(command instanceof Command.Exit)) {
+            log.warning("command ignored, processor is shutting down: " + command);
+            return;
+        }
+        try {
+            switch (command) {
+                case Command.Login login -> enqueueTo(route(login.userId()), login);
+                case Command.Logout logout -> enqueueTo(route(logout.userId()), logout);
+                case Command.DataModify modify -> enqueueTo(route(modify.userId()), modify);
+                // Invalid lines have no user; queue 0 logs them in order.
+                case Command.Invalid invalid -> enqueueTo(0, invalid);
+                case Command.Stats ignored -> printStatsAfterBarrier();
+                case Command.Exit ignored -> broadcastExit();
+                case Command.Barrier barrier -> enqueueTo(0, barrier);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while submitting command", e);
+        }
+    }
+
+    /**
+     * Idempotent shutdown request, e.g. from a JVM shutdown hook.
+     * Broadcasts {@code EXIT()} to every queue if not already done.
+     */
+    public void requestShutdown() {
+        if (shutdownRequested.compareAndSet(false, true) && running) {
+            submit(new Command.Exit());
+        }
     }
 
     /** Whether the processor is still accepting and dispatching commands. */
@@ -87,9 +244,74 @@ public final class AsyncCommandProcessor {
         return running;
     }
 
-    private void dispatchLoop() {
+    /** Wait until all worker threads have finished. */
+    public void awaitTermination() throws InterruptedException {
+        for (Thread worker : workers) {
+            worker.join(TimeUnit.SECONDS.toMillis(shutdownTimeoutSeconds));
+        }
+        for (Thread worker : workers) {
+            if (worker.isAlive()) {
+                worker.interrupt();
+            }
+        }
+        for (Thread worker : workers) {
+            worker.join(TimeUnit.SECONDS.toMillis(shutdownTimeoutSeconds));
+        }
+    }
+
+    /**
+     * Sticky assignment, created only here, in the router, at enqueue
+     * time. Picks the least-loaded queue by
+     * {@code queue.size() + assignedUsers}; ties go to the lowest index.
+     */
+    private int route(String userId) {
+        Integer existing = routing.get(userId);
+        if (existing != null) {
+            return existing;
+        }
+        int best = 0;
+        int bestLoad = Integer.MAX_VALUE;
+        for (int i = 0; i < queueCount; i++) {
+            int load = queues.get(i).size() + assignedCounts[i];
+            if (load < bestLoad) {
+                bestLoad = load;
+                best = i;
+            }
+        }
+        routing.put(userId, best);
+        assignedCounts[best]++;
+        return best;
+    }
+
+    private void enqueueTo(int queueIndex, Command command) throws InterruptedException {
+        queues.get(queueIndex).put(command);
+    }
+
+    /** Send a barrier to every queue, wait for all workers to drain, then print. */
+    private void printStatsAfterBarrier() throws InterruptedException {
+        CountDownLatch drained = new CountDownLatch(queueCount);
+        for (int i = 0; i < queueCount; i++) {
+            queues.get(i).put(new Command.Barrier(drained));
+        }
+        boolean allDrained = drained.await(shutdownTimeoutSeconds, TimeUnit.SECONDS);
+        if (!allDrained) {
+            log.warning("STATS barrier timed out; statistics may be partial");
+        }
+        out.println(sessions.snapshot().format());
+        out.flush();
+    }
+
+    private void broadcastExit() throws InterruptedException {
+        running = false;
+        for (int i = 0; i < queueCount; i++) {
+            queues.get(i).put(new Command.Exit());
+        }
+    }
+
+    private void workerLoop(int index) {
+        BlockingQueue<Command> queue = queues.get(index);
         try {
-            while (running) {
+            while (true) {
                 Command command = queue.take();
                 dispatch(command);
                 if (command instanceof Command.Exit) {
@@ -98,9 +320,7 @@ public final class AsyncCommandProcessor {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            err.println("WARNING: dispatcher interrupted, shutting down");
-        } finally {
-            shutdownDbWriter();
+            log.warning("worker-" + index + " interrupted, shutting down");
         }
     }
 
@@ -108,78 +328,50 @@ public final class AsyncCommandProcessor {
         switch (command) {
             case Command.Login login -> {
                 if (sessions.login(login.userId())) {
-                    submitDbWrite(() -> sessionStore.setLoggedIn(login.userId(), true));
+                    writeSafely(() -> sessionStore.setLoggedIn(login.userId(), true));
                 } else {
-                    err.println("WARNING: user already logged in: " + login.userId());
+                    log.warning("user already logged in: " + login.userId());
                 }
             }
             case Command.Logout logout -> {
                 if (sessions.logout(logout.userId())) {
-                    submitDbWrite(() -> sessionStore.setLoggedIn(logout.userId(), false));
+                    writeSafely(() -> sessionStore.setLoggedIn(logout.userId(), false));
                 } else {
-                    err.println("WARNING: user not logged in, cannot log out: " + logout.userId());
+                    log.warning("user not logged in, cannot log out: " + logout.userId());
                 }
             }
             case Command.DataModify modify -> {
                 if (sessions.recordModification(modify.userId())) {
                     Instant now = Instant.now();
-                    submitDbWrite(() -> modifications.recordModification(modify.userId(), now));
+                    writeSafely(() -> modifications.recordModification(modify.userId(), now));
                 } else {
-                    err.println("WARNING: DATA_MODIFY ignored, user not logged in: "
-                            + modify.userId());
+                    log.warning("DATA_MODIFY ignored, user not logged in: " + modify.userId());
                 }
             }
-            case Command.Stats ignored -> {
-                awaitPendingWrites();
-                out.println(sessions.snapshot().format());
-                out.flush();
-            }
+            case Command.Stats ignored ->
+                    // The router prints STATS after the barrier; a worker
+                    // must never see one. Log and ignore defensively.
+                    log.warning("unexpected STATS command reached a worker; ignored");
             case Command.Exit ignored -> {
-                awaitPendingWrites();
-                running = false;
+                // Handled by the worker loop; nothing to do here.
             }
-            case Command.Invalid invalid -> err.println(
-                    "WARNING: invalid command ignored: '" + invalid.rawLine()
+            case Command.Invalid invalid -> log.warning(
+                    "invalid command ignored: '" + invalid.rawLine()
                             + "' (" + invalid.reason() + ")");
+            case Command.Barrier barrier -> barrier.done().countDown();
         }
     }
 
-    /** Submit a database write to the single writer thread. */
-    private void submitDbWrite(Runnable write) {
-        CompletableFuture<?> future = CompletableFuture.runAsync(() -> {
-            try {
-                write.run();
-            } catch (RuntimeException e) {
-                // A failed write must not kill the dispatcher or the app.
-                err.println("WARNING: database write failed: " + e.getMessage());
-            }
-        }, dbWriter);
-        pendingWrites.add(future);
-    }
-
-    /** Wait for all writes submitted so far. Called only by the dispatcher. */
-    private void awaitPendingWrites() {
-        if (pendingWrites.isEmpty()) {
-            return;
-        }
-        List<CompletableFuture<?>> writes = new ArrayList<>(pendingWrites);
-        pendingWrites.clear();
+    /**
+     * Run a database write in the worker thread. A failed write must
+     * not kill the worker or the app; it is logged and the worker
+     * moves on to the next command.
+     */
+    private void writeSafely(Runnable write) {
         try {
-            CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).join();
+            write.run();
         } catch (RuntimeException e) {
-            err.println("WARNING: waiting for database writes failed: " + e.getMessage());
-        }
-    }
-
-    private void shutdownDbWriter() {
-        dbWriter.shutdown();
-        try {
-            if (!dbWriter.awaitTermination(10, TimeUnit.SECONDS)) {
-                dbWriter.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            dbWriter.shutdownNow();
+            log.warning("database write failed: " + e.getMessage());
         }
     }
 }
