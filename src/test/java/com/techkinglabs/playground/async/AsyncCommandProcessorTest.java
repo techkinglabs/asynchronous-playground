@@ -18,10 +18,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -483,5 +485,30 @@ class AsyncCommandProcessorTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void drainStrandedReturnsQueuedCommands() {
+        BlockingQueue<Command> queue = new LinkedBlockingQueue<>();
+        queue.add(new Command.DataModify("jozef"));
+        queue.add(new Command.Login("anna"));
+        assertEquals(List.of(new Command.DataModify("jozef"), new Command.Login("anna")),
+                AsyncCommandProcessor.drainStranded(queue));
+        assertTrue(queue.isEmpty());
+        assertTrue(AsyncCommandProcessor.drainStranded(queue).isEmpty());
+    }
+
+    @Test
+    void cleanShutdownReportsNoStrandedCommands() throws InterruptedException {
+        ByteArrayOutputStream errBytes = new ByteArrayOutputStream();
+        AsyncCommandProcessor processor = processorWith(new SessionService(),
+                new InMemoryModificationRepository(), new InMemorySessionRepository(),
+                new ByteArrayOutputStream(), errBytes);
+        processor.submit(new Command.Login("jozef"));
+        processor.submit(new Command.DataModify("jozef"));
+        processor.submit(new Command.Exit());
+        assertTrue(processor.awaitTermination());
+        assertFalse(errBytes.toString().contains("stranded behind EXIT"),
+                "a clean shutdown must not report stranded commands");
     }
 }

@@ -229,11 +229,20 @@ public final class AsyncCommandProcessor {
      * <p>One documented race remains: a command that is already
      * mid-submit when shutdown starts can land behind the
      * {@code EXIT()} marker in its queue and never be processed.
-     * That is equivalent to the existing "command ignored,
-     * processor is shutting down" behaviour — it was submitted
-     * while shutdown was already in progress — only silent
-     * instead of logged. No lock can close this window, because
-     * {@link BlockingQueue} offers no atomic "put if not closed".</p>
+     * That is <b>not</b> equivalent to the "command ignored,
+     * processor is shutting down" case: an ignored command is
+     * never enqueued, while this one is enqueued and then lost
+     * — and until recently nobody found out. It is a real loss
+     * of an in-flight command, acceptable only because shutdown
+     * was already in progress (an emergency shutdown may lose
+     * a command that was racing it), and it is now explicit
+     * instead of silent: the worker that takes {@code EXIT()}
+     * drains whatever is left behind the marker and logs it on
+     * STDERR (see {@link #workerLoop}). Fully preventing it
+     * would require holding a lock across the blocking
+     * {@code put()} — which deadlocks shutdown again — or an
+     * atomic "put if not closed", which {@link BlockingQueue}
+     * does not offer.</p>
      */
     public void submit(Command command) {
         if (!running && !(command instanceof Command.Exit)) {
@@ -437,6 +446,7 @@ public final class AsyncCommandProcessor {
                 Command command = queue.take();
                 dispatch(command);
                 if (command instanceof Command.Exit) {
+                    reportStrandedCommands(index, queue);
                     break;
                 }
             }
@@ -444,6 +454,35 @@ public final class AsyncCommandProcessor {
             Thread.currentThread().interrupt();
             log.warning("worker-" + index + " interrupted, shutting down");
         }
+    }
+
+    /**
+     * Report commands stranded behind the {@code EXIT()} marker.
+     * Everything ahead of {@code EXIT()} was already processed
+     * (FIFO), so whatever is still queued was enqueued while
+     * shutdown was already in progress and will never be
+     * processed — the worker is dying now. Drain and log it on
+     * STDERR instead of losing it silently.
+     *
+     * <p>A command whose {@code put()} completes after this
+     * drain is still missed; that window is one {@code put()}
+     * long and cannot be closed without holding a lock across
+     * {@code put()}, which would deadlock shutdown again.</p>
+     */
+    private void reportStrandedCommands(int index, BlockingQueue<Command> queue) {
+        List<Command> stranded = drainStranded(queue);
+        if (!stranded.isEmpty()) {
+            log.warning("worker-" + index + " shutting down with "
+                    + stranded.size() + " command(s) stranded behind EXIT(), they will not be processed: "
+                    + stranded);
+        }
+    }
+
+    /** Drain whatever is still queued (package-private for tests). */
+    static List<Command> drainStranded(BlockingQueue<Command> queue) {
+        List<Command> stranded = new ArrayList<>();
+        queue.drainTo(stranded);
+        return stranded;
     }
 
     /**

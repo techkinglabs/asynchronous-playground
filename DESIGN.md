@@ -83,9 +83,10 @@ The wait is bounded: markers are enqueued with a time-limited
 `offer()` under one shared deadline
 (`shutdown.timeout.seconds`), never with a blocking `put()` — a
 stuck worker with a full queue would otherwise hang the router
-forever before the timeout even started, and the router holds
-the submit lock while waiting, so even SIGTERM could not get an
-`EXIT()` through. If the barrier does not complete in time,
+forever before the timeout even started. The barrier wait itself
+holds no lock: `submit()` is not synchronised (only the routing
+decision is), so a shutdown hook can broadcast `EXIT()`
+concurrently while the router waits for the barrier. If the barrier does not complete in time,
 `STATS()` is not printed at all (an error goes to STDERR
 instead): printing the partial snapshot as valid statistics
 would contradict the consistency the barrier exists for. The
@@ -171,8 +172,15 @@ can always broadcast `EXIT()` and the JVM can halt once the
 hook returns, even while the router is still blocked in
 `put()`. The one race this leaves — a command mid-submit when
 shutdown starts landing behind the `EXIT()` marker — is
-documented in `AsyncCommandProcessor.submit()`; it is
-equivalent to the existing "command ignored during shutdown".
+documented in `AsyncCommandProcessor.submit()`. It is a real
+loss, not an ignored command: an ignored command is never
+enqueued, while this one is enqueued and never processed. It
+is acceptable only because shutdown was already in progress,
+and it is now explicit: the worker that takes `EXIT()` drains
+whatever is left behind the marker and logs it on STDERR, so
+the loss is reported instead of silent. (A command whose
+`put()` completes after that drain is still missed; that
+window is one `put()` long.)
 
 ## Why one H2 database with N connections, not N databases?
 
