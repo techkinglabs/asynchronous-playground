@@ -159,8 +159,9 @@ for the same result, plus 8x JVM overhead.
   activity nor the cost difference between a `LOGIN` and a
   `DATA_MODIFY` (a DB write).
 - H2's single file is the ultimate bottleneck: 8 workers write in
-  parallel, but the file and disk are shared. Measured speed-up is
-  2–4x on piped input, not 8x, and 0x for a human typing at a console.
+  parallel, but the file and disk are shared. The speed-up on piped
+  input was not measured, so no speed-up figure is claimed here;
+  for a human typing at a console it is effectively 0x.
 - `snapshot()` is per-user atomic; global consistency comes from
   the barrier, not from the snapshot itself.
 - The router is a single thread. It is not a bottleneck for STDIN

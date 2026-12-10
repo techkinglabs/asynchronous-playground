@@ -346,28 +346,48 @@ public final class AsyncCommandProcessor {
         }
     }
 
+    /**
+     * Dispatch one command on a worker thread.
+     *
+     * <p>Ordering rule: the database write goes first, the in-memory
+     * {@link SessionService} is updated only if the write succeeded.
+     * The other way round would leave memory and the database
+     * diverged whenever a write fails — the user would look logged
+     * in (or the modification counted) in this run, but a restart
+     * restoring state from the database would show the opposite.</p>
+     *
+     * <p>The check-then-act in the branches below
+     * ({@code isLoggedIn} followed by {@code login} /
+     * {@code logout} / {@code recordModification}) is safe only
+     * because of sticky routing: commands for one user are always
+     * assigned to the same queue, so only this worker ever dispatches
+     * commands for that user, and no other worker can change this
+     * user's login state between the check and the update. If
+     * routing ever stopped being sticky, this would have to become
+     * a single atomic operation again.</p>
+     */
     private void dispatch(Command command) {
         switch (command) {
             case Command.Login login -> {
-                if (sessions.login(login.userId())) {
-                    writeSafely(() -> sessionStore.setLoggedIn(login.userId(), true));
-                } else {
+                if (sessions.isLoggedIn(login.userId())) {
                     log.warning("user already logged in: " + login.userId());
+                } else if (writeSafely(() -> sessionStore.setLoggedIn(login.userId(), true))) {
+                    sessions.login(login.userId());
                 }
             }
             case Command.Logout logout -> {
-                if (sessions.logout(logout.userId())) {
-                    writeSafely(() -> sessionStore.setLoggedIn(logout.userId(), false));
-                } else {
+                if (!sessions.isLoggedIn(logout.userId())) {
                     log.warning("user not logged in, cannot log out: " + logout.userId());
+                } else if (writeSafely(() -> sessionStore.setLoggedIn(logout.userId(), false))) {
+                    sessions.logout(logout.userId());
                 }
             }
             case Command.DataModify modify -> {
-                if (sessions.recordModification(modify.userId())) {
-                    Instant now = Instant.now();
-                    writeSafely(() -> modifications.recordModification(modify.userId(), now));
-                } else {
+                if (!sessions.isLoggedIn(modify.userId())) {
                     log.warning("DATA_MODIFY ignored, user not logged in: " + modify.userId());
+                } else if (writeSafely(() ->
+                        modifications.recordModification(modify.userId(), Instant.now()))) {
+                    sessions.recordModification(modify.userId());
                 }
             }
             case Command.Stats ignored ->
@@ -388,12 +408,19 @@ public final class AsyncCommandProcessor {
      * Run a database write in the worker thread. A failed write must
      * not kill the worker or the app; it is logged and the worker
      * moves on to the next command.
+     *
+     * @return {@code true} if the write succeeded, {@code false} if
+     *         it failed — the caller must not update in-memory state
+     *         after a failed write, or memory and the database
+     *         would diverge
      */
-    private void writeSafely(Runnable write) {
+    private boolean writeSafely(Runnable write) {
         try {
             write.run();
+            return true;
         } catch (RuntimeException e) {
             log.warning("database write failed: " + e.getMessage());
+            return false;
         }
     }
 }

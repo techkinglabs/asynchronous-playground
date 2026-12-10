@@ -31,8 +31,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>The class has no I/O and no database dependency, which keeps it
  * unit-testable in isolation. Persistence is the caller's
- * responsibility: the async processor persists a change only after
- * this service has accepted it.</p>
+ * responsibility: the async processor updates this service only
+ * after the database write succeeded.</p>
  */
 public final class SessionService {
 
